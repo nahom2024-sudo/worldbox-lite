@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>WorldBox Lite</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; user-select:none; }
+    html, body { width:100%; height:100%; overflow:hidden; background:#0a0a12; font-family:system-ui,-apple-system,sans-serif; color:#e8e8ff; }
+    #app { display:flex; flex-direction:column; height:100%; }
+    #topbar {
+      display:flex; align-items:center; justify-content:space-between;
+      padding:8px 12px; padding-top:calc(8px + env(safe-area-inset-top));
+      background:linear-gradient(180deg,#1a1a2e,#12121f); border-bottom:1px solid #2a2a4a;
+      font-size:13px; gap:8px; flex-shrink:0;
+    }
+    #topbar .title { font-weight:700; letter-spacing:0.5px; color:#8cf; }
+    #stats { display:flex; gap:10px; font-size:12px; }
+    #stats span { background:rgba(40,40,80,0.6); padding:3px 8px; border-radius:10px; }
+    #canvas-wrap { flex:1; position:relative; overflow:hidden; touch-action:none; }
+    canvas { display:block; width:100%; height:100%; image-rendering:pixelated; }
+    #toolbar {
+      display:flex; flex-wrap:nowrap; overflow-x:auto; gap:6px;
+      padding:10px 10px calc(10px + env(safe-area-inset-bottom));
+      background:#12121f; border-top:1px solid #2a2a4a;
+      -webkit-overflow-scrolling:touch; flex-shrink:0;
+    }
+    .tool {
+      flex:0 0 auto; width:58px; height:58px; border-radius:14px;
+      border:2px solid #333355; background:#1e1e35;
+      display:flex; flex-direction:column; align-items:center; justify-content:center;
+      font-size:20px; color:#ccc; cursor:pointer; transition:0.15s;
+    }
+    .tool span { font-size:9px; margin-top:2px; opacity:0.8; }
+    .tool.active { border-color:#5af; background:#2a2a55; box-shadow:0 0 12px rgba(80,160,255,0.4); color:#fff; }
+    .tool:active { transform:scale(0.92); }
+    #msg {
+      position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+      background:rgba(10,10,30,0.92); padding:14px 22px; border-radius:14px;
+      border:1px solid #4a6aff; font-size:15px; pointer-events:none; display:none; z-index:20;
+      text-align:center; max-width:80%;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="topbar">
+      <div class="title">🌍 WorldBox Lite</div>
+      <div id="stats">
+        <span id="pop">👥 0</span>
+        <span id="anim">🐾 0</span>
+        <span id="tick">⏱ 0</span>
+      </div>
+    </div>
+    <div id="canvas-wrap">
+      <canvas id="c"></canvas>
+      <div id="msg"></div>
+    </div>
+    <div id="toolbar"></div>
+  </div>
+
+<script>
+(function(){
+  // ============ CONFIG ============
+  const COLS = 64;
+  const ROWS = 40;
+  const TILE = {
+    EMPTY: 0, WATER: 1, LAND: 2, FOREST: 3, MOUNTAIN: 4, SAND: 5, SNOW: 6, LAVA: 7, FIRE: 8
+  };
+  const COLORS = {
+    [TILE.EMPTY]: '#1a1a2e',
+    [TILE.WATER]: '#1e5f9e',
+    [TILE.LAND]:  '#4a7c3f',
+    [TILE.FOREST]:'#2d5a27',
+    [TILE.MOUNTAIN]:'#6b6b7a',
+    [TILE.SAND]:  '#c2a36b',
+    [TILE.SNOW]:  '#d8e8f0',
+    [TILE.LAVA]:  '#e85d04',
+    [TILE.FIRE]:  '#ff6b00'
+  };
+
+  // ============ STATE ============
+  let world = new Uint8Array(COLS * ROWS);
+  let units = [];          // {x,y,type,hp,age,energy,dir}
+  let selectedTool = 'land';
+  let brushSize = 1;
+  let tick = 0;
+  let running = true;
+  let camera = {x:0, y:0, zoom:1};
+  let isPainting = false;
+  let lastPaint = {x:-1,y:-1};
+
+  // ============ TOOLS ============
+  const tools = [
+    {id:'land',     icon:'🟩', name:'Land'},
+    {id:'water',    icon:'🟦', name:'Vatten'},
+    {id:'forest',   icon:'🌲', name:'Skog'},
+    {id:'mountain', icon:'⛰️', name:'Berg'},
+    {id:'sand',     icon:'🏖️', name:'Sand'},
+    {id:'snow',     icon:'❄️', name:'Snö'},
+    {id:'human',    icon:'👤', name:'Människa'},
+    {id:'animal',   icon:'🐺', name:'Djur'},
+    {id:'rain',     icon:'🌧️', name:'Regn'},
+    {id:'fire',     icon:'🔥', name:'Eld'},
+    {id:'meteor',   icon:'☄️', name:'Meteor'},
+    {id:'lava',     icon:'🌋', name:'Lava'},
+    {id:'erase',    icon:'🧹', name:'Radera'},
+    {id:'brush1',   icon:'•',  name:'Pensel1'},
+    {id:'brush2',   icon:'●',  name:'Pensel2'},
+    {id:'brush3',   icon:'⬤',  name:'Pensel3'},
+  ];
+
+  const toolbar = document.getElementById('toolbar');
+  tools.forEach(t => {
+    const btn = document.createElement('div');
+    btn.className = 'tool' + (t.id === selectedTool ? ' active' : '');
+    btn.dataset.id = t.id;
+    btn.innerHTML = t.icon + '<span>' + t.name + '</span>';
+    btn.onclick = () => selectTool(t.id);
+    toolbar.appendChild(btn);
+  });
+
+  function selectTool(id) {
+    if (id === 'brush1') { brushSize = 1; return; }
+    if (id === 'brush2') { brushSize = 2; return; }
+    if (id === 'brush3') { brushSize = 3; return; }
+    selectedTool = id;
+    document.querySelectorAll('.tool').forEach(b => {
+      b.classList.toggle('active', b.dataset.id === id);
+    });
+  }
+
+  // ============ WORLD GEN ============
+  function generateWorld() {
+    // Simple noise-ish generation
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const n = Math.sin(x*0.15)*Math.cos(y*0.18) + Math.sin(x*0.07+y*0.09)*0.6;
+        let t = TILE.LAND;
+        if (n < -0.35) t = TILE.WATER;
+        else if (n > 0.55) t = TILE.MOUNTAIN;
+        else if (n > 0.25) t = TILE.FOREST;
+        else if (Math.random() < 0.08) t = TILE.SAND;
+        world[y*COLS + x] = t;
+      }
+    }
+    // Add some starting life
+    for (let i = 0; i < 8; i++) spawnUnit('human', Math.floor(Math.random()*COLS), Math.floor(Math.random()*ROWS));
+    for (let i = 0; i < 12; i++) spawnUnit('animal', Math.floor(Math.random()*COLS), Math.floor(Math.random()*ROWS));
+  }
+
+  function getTile(x, y) {
+    if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return TILE.WATER;
+    return world[y * COLS + x];
+  }
+  function setTile(x, y, t) {
+    if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
+    world[y * COLS + x] = t;
+  }
+
+  // ============ UNITS ============
+  function spawnUnit(type, x, y) {
+    const t = getTile(x, y);
+    if (t === TILE.WATER || t === TILE.LAVA || t === TILE.MOUNTAIN) return;
+    units.push({
+      x, y, type,
+      hp: type === 'human' ? 40 : 25,
+      maxHp: type === 'human' ? 40 : 25,
+      age: 0,
+      energy: 30 + Math.random()*20,
+      dir: Math.floor(Math.random()*4),
+      cooldown: 0
+    });
+  }
+
+  function updateUnits() {
+    for (let i = units.length - 1; i >= 0; i--) {
+      const u = units[i];
+      u.age++;
+      u.energy -= 0.15;
+      u.cooldown = Math.max(0, u.cooldown - 1);
+
+      // Die
+      if (u.hp <= 0 || u.energy <= 0 || u.age > (u.type === 'human' ? 900 : 600)) {
+        units.splice(i, 1);
+        continue;
+      }
+
+      const tile = getTile(u.x, u.y);
+      // Fire / lava damage
+      if (tile === TILE.FIRE || tile === TILE.LAVA) {
+        u.hp -= 8;
+        continue;
+      }
+      // Water drown for animals sometimes
+      if (tile === TILE.WATER) {
+        u.hp -= 2;
+        continue;
+      }
+
+      // Eat / rest on good tiles
+      if (tile === TILE.FOREST || tile === TILE.LAND) {
+        u.energy = Math.min(60, u.energy + 1.2);
+        if (tile === TILE.FOREST && Math.random() < 0.02) {
+          // nibble forest
+          if (Math.random() < 0.3) setTile(u.x, u.y, TILE.LAND);
+        }
+      }
+
+      // Reproduce
+      if (u.energy > 45 && u.age > 80 && u.cooldown === 0 && Math.random() < 0.008) {
+        const nx = u.x + (Math.random()<0.5?-1:1);
+        const ny = u.y + (Math.random()<0.5?-1:1);
+        if (getTile(nx, ny) !== TILE.WATER && getTile(nx, ny) !== TILE.LAVA) {
+          spawnUnit(u.type, nx, ny);
+          u.energy -= 20;
+          u.cooldown = 40;
+        }
+      }
+
+      // Move
+      if (Math.random() < 0.55) {
+        const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+        // Prefer land/forest
+        let best = null, bestScore = -999;
+        for (const [dx,dy] of dirs) {
+          const nx = u.x + dx, ny = u.y + dy;
+          const tt = getTile(nx, ny);
+          let score = Math.random();
+          if (tt === TILE.LAND || tt === TILE.FOREST) score += 2;
+          if (tt === TILE.SAND) score += 0.5;
+          if (tt === TILE.WATER || tt === TILE.LAVA || tt === TILE.FIRE) score -= 5;
+          if (tt === TILE.MOUNTAIN) score -= 1;
+          if (score > bestScore) { bestScore = score; best = [nx, ny]; }
+        }
+        if (best) { u.x = best[0]; u.y = best[1]; }
+      }
+    }
+  }
+
+  // ============ WORLD SIM ============
+  function updateWorld() {
+    // Fire spread & extinguish
+    const nextFire = [];
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const t = getTile(x, y);
+        if (t === TILE.FIRE) {
+          // Chance to burn out or spread
+          if (Math.random() < 0.08) setTile(x, y, TILE.LAND);
+          else {
+            // spread to neighbors
+            [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx,dy]) => {
+              const nt = getTile(x+dx, y+dy);
+              if ((nt === TILE.FOREST || nt === TILE.LAND) && Math.random() < 0.12) {
+                nextFire.push([x+dx, y+dy]);
+              }
+            });
+          }
+        }
+        if (t === TILE.LAVA && Math.random() < 0.01) {
+          // cool down slowly
+          setTile(x, y, TILE.MOUNTAIN);
+        }
+      }
+    }
+    nextFire.forEach(([x,y]) => setTile(x, y, TILE.FIRE));
+  }
+
+  // ============ PAINTING ============
+  function applyTool(gx, gy) {
+    const r = brushSize - 1;
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (dx*dx + dy*dy > r*r + 0.5) continue;
+        const x = gx + dx, y = gy + dy;
+        if (x < 0 || y < 0 || x >= COLS || y >= ROWS) continue;
+
+        switch (selectedTool) {
+          case 'land':     setTile(x, y, TILE.LAND); break;
+          case 'water':    setTile(x, y, TILE.WATER); break;
+          case 'forest':   setTile(x, y, TILE.FOREST); break;
+          case 'mountain': setTile(x, y, TILE.MOUNTAIN); break;
+          case 'sand':     setTile(x, y, TILE.SAND); break;
+          case 'snow':     setTile(x, y, TILE.SNOW); break;
+          case 'lava':     setTile(x, y, TILE.LAVA); break;
+          case 'fire':     if (getTile(x,y) !== TILE.WATER) setTile(x, y, TILE.FIRE); break;
+          case 'erase':    setTile(x, y, TILE.EMPTY); break;
+          case 'human':    if (dx===0 && dy===0) spawnUnit('human', x, y); break;
+          case 'animal':   if (dx===0 && dy===0) spawnUnit('animal', x, y); break;
+          case 'rain':
+            // turn fire to land, grow some forest, fill small water
+            if (getTile(x,y) === TILE.FIRE) setTile(x,y, TILE.LAND);
+            else if (getTile(x,y) === TILE.LAND && Math.random() < 0.15) setTile(x,y, TILE.FOREST);
+            else if (getTile(x,y) === TILE.EMPTY) setTile(x,y, TILE.WATER);
+            break;
+          case 'meteor':
+            if (dx===0 && dy===0) {
+              // big explosion
+              for (let ey=-3; ey<=3; ey++) for (let ex=-3; ex<=3; ex++) {
+                if (ex*ex+ey*ey > 10) continue;
+                const mx = x+ex, my = y+ey;
+                setTile(mx, my, Math.random()<0.4 ? TILE.LAVA : TILE.FIRE);
+                // kill units
+                units = units.filter(u => !(Math.abs(u.x-mx)<2 && Math.abs(u.y-my)<2));
+              }
+              showMsg('☄️ Meteor nedslag!');
+            }
+            break;
+        }
+      }
+    }
+  }
+
+  // ============ RENDER ============
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let cellW, cellH;
+
+  function resize() {
+    const wrap = document.getElementById('canvas-wrap');
+    const rect = wrap.getBoundingClientRect();
+    canvas.width = rect.width * devicePixelRatio;
+    canvas.height = rect.height * devicePixelRatio;
+    canvas.style.width = rect.width + 'px';
+    canvas.style.height = rect.height + 'px';
+    cellW = canvas.width / COLS;
+    cellH = canvas.height / ROWS;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function render() {
+    ctx.fillStyle = '#0a0a12';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Tiles
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const t = world[y * COLS + x];
+        ctx.fillStyle = COLORS[t] || '#333';
+        ctx.fillRect(x * cellW, y * cellH, cellW + 0.5, cellH + 0.5);
+
+        // subtle variation
+        if (t === TILE.FOREST) {
+          ctx.fillStyle = 'rgba(20,60,20,0.3)';
+          ctx.fillRect(x*cellW + cellW*0.3, y*cellH + cellH*0.2, cellW*0.4, cellH*0.5);
+        }
+        if (t === TILE.FIRE) {
+          ctx.fillStyle = Math.random() < 0.5 ? '#ff9f1c' : '#ff6b00';
+          ctx.fillRect(x*cellW + cellW*0.2, y*cellH + cellH*0.15, cellW*0.6, cellH*0.7);
+        }
+      }
+    }
+
+    // Units
+    for (const u of units) {
+      const px = u.x * cellW + cellW * 0.5;
+      const py = u.y * cellH + cellH * 0.5;
+      const r = Math.min(cellW, cellH) * 0.35;
+
+      if (u.type === 'human') {
+        ctx.fillStyle = '#f4d35e';
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI*2);
+        ctx.fill();
+        // head highlight
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.arc(px - r*0.2, py - r*0.2, r*0.4, 0, Math.PI*2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#c77dff';
+        ctx.beginPath();
+        ctx.arc(px, py, r * 0.9, 0, Math.PI*2);
+        ctx.fill();
+      }
+
+      // health bar if damaged
+      if (u.hp < u.maxHp) {
+        ctx.fillStyle = '#333';
+        ctx.fillRect(px - r, py - r - 4, r*2, 3);
+        ctx.fillStyle = u.hp > u.maxHp*0.4 ? '#4caf50' : '#e53935';
+        ctx.fillRect(px - r, py - r - 4, r*2 * (u.hp / u.maxHp), 3);
+      }
+    }
+  }
+
+  // ============ INPUT ============
+  function screenToGrid(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = ((clientX - rect.left) / rect.width) * COLS;
+    const y = ((clientY - rect.top) / rect.height) * ROWS;
+    return {x: Math.floor(x), y: Math.floor(y)};
+  }
+
+  function onStart(e) {
+    isPainting = true;
+    const p = e.touches ? e.touches[0] : e;
+    const g = screenToGrid(p.clientX, p.clientY);
+    lastPaint = g;
+    applyTool(g.x, g.y);
+  }
+  function onMove(e) {
+    if (!isPainting) return;
+    e.preventDefault();
+    const p = e.touches ? e.touches[0] : e;
+    const g = screenToGrid(p.clientX, p.clientY);
+    if (g.x !== lastPaint.x || g.y !== lastPaint.y) {
+      // simple line fill
+      const steps = Math.max(Math.abs(g.x - lastPaint.x), Math.abs(g.y - lastPaint.y)) + 1;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        applyTool(
+          Math.round(lastPaint.x + (g.x - lastPaint.x) * t),
+          Math.round(lastPaint.y + (g.y - lastPaint.y) * t)
+        );
+      }
+      lastPaint = g;
+    }
+  }
+  function onEnd() { isPainting = false; }
+
+  canvas.addEventListener('mousedown', onStart);
+  canvas.addEventListener('mousemove', onMove);
+  canvas.addEventListener('mouseup', onEnd);
+  canvas.addEventListener('mouseleave', onEnd);
+  canvas.addEventListener('touchstart', onStart, {passive:false});
+  canvas.addEventListener('touchmove', onMove, {passive:false});
+  canvas.addEventListener('touchend', onEnd);
+
+  // ============ UI HELPERS ============
+  function showMsg(txt, ms=1800) {
+    const el = document.getElementById('msg');
+    el.textContent = txt;
+    el.style.display = 'block';
+    setTimeout(() => el.style.display = 'none', ms);
+  }
+
+  function updateStats() {
+    const humans = units.filter(u => u.type === 'human').length;
+    const animals = units.filter(u => u.type === 'animal').length;
+    document.getElementById('pop').textContent = '👥 ' + humans;
+    document.getElementById('anim').textContent = '🐾 ' + animals;
+    document.getElementById('tick').textContent = '⏱ ' + tick;
+  }
+
+  // ============ MAIN LOOP ============
+  generateWorld();
+  showMsg('Forma världen! Välj verktyg och måla ✏️', 3000);
+
+  let last = performance.now();
+  function loop(now) {
+    const dt = now - last;
+    if (dt > 80) { // ~12 ticks/sec
+      last = now;
+      tick++;
+      updateUnits();
+      if (tick % 2 === 0) updateWorld();
+      updateStats();
+    }
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
